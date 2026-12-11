@@ -3,13 +3,19 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'self';
+                   script-src 'self' 'unsafe-inline';
+                   style-src 'self' 'unsafe-inline';
+                   img-src 'self' data: https://api.qrserver.com;
+                   connect-src https://qlqsnmkokradybjaygby.supabase.co;">
     <title>Scan Sense — PC Receive</title>
     <style>
         body { background: #0a0a0a; color: #f0f0f0; font-family: system-ui, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
-        .card { background: #141414; border: 1px solid #242424; padding: 40px; border-radius: 16px; text-align: center; max-width: 380px; width: 90%; }
-        h1 { font-size: 20px; margin: 0 0 8px; letter-spacing: 0.05em; }
-        p { color: #888; font-size: 14px; margin: 0 0 24px; }
-        .qr-wrap { background: #fff; padding: 14px; border-radius: 12px; display: inline-block; margin-bottom: 20px; }
+        .card { background: #141414; border: 1px solid #242424; padding: 36px; border-radius: 16px; text-align: center; max-width: 380px; width: 90%; }
+        h1 { font-size: 20px; margin: 0 0 16px; letter-spacing: 0.05em; }
+        .qr-wrap { background: #fff; padding: 14px; border-radius: 12px; display: inline-block; margin-bottom: 16px; }
+        .otp-box { font-size: 26px; font-weight: 700; letter-spacing: 0.25em; color: #f5f5f5; background: #1b1b1b; border: 1px solid #2c2c2c; padding: 10px 16px; border-radius: 10px; margin-bottom: 16px; font-family: ui-monospace, monospace; }
         .status { font-size: 13px; color: #a3a3a3; background: #1c1c1c; padding: 10px 14px; border-radius: 8px; }
         .received { margin-top: 16px; text-align: left; font-size: 13px; color: #d4d4d4; }
     </style>
@@ -17,85 +23,133 @@
 <body>
     <div class="card">
         <h1>SCAN SENSE</h1>
-        <p>Open Scan Sense on your phone and tap <b>Link PC</b></p>
         <div class="qr-wrap">
             <img id="qr" width="210" height="210" alt="QR Code" />
         </div>
-        <div class="status" id="status">Waiting for scans...</div>
+        <div class="otp-box" id="otp">------</div>
+        <div class="status" id="status">Starting session...</div>
         <div class="received" id="log"></div>
     </div>
 
     <script>
-        const SUPABASE_URL = "https://qlqsnmkokradybjaygby.supabase.co";
+        const RELAY_URL = "https://qlqsnmkokradybjaygby.supabase.co/functions/v1/pc-relay";
         const ANON_KEY = "sb_publishable_JSxWE382r9dzuQc_rgf4KQ_pai6udIz";
-        const BUCKET = "scans";
 
-        const sessionId = "sess_" + Math.random().toString(36).substring(2, 12);
-        const qrPayload = `scansense://${sessionId}`;
-        document.getElementById("qr").src =
-            `https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=${encodeURIComponent(qrPayload)}`;
-
-        const headers = {
+        const baseHeaders = {
             "apikey": ANON_KEY,
-            "Authorization": `Bearer ${ANON_KEY}`
+            "Authorization": `Bearer ${ANON_KEY}`,
+            "Content-Type": "application/json"
         };
 
-        fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${sessionId}/online.txt`, {
-            method: "POST",
-            headers: { ...headers, "Content-Type": "text/plain", "x-upsert": "true" },
-            body: "online"
-        });
+        let sessionId = null;
+        let pcToken = null;
+        let pollTimer = null;
+        const inProgress = new Set();
 
-        function markOffline() {
-            fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${sessionId}/online.txt`, {
-                method: "DELETE",
-                headers,
+        function setStatus(msg) {
+            document.getElementById("status").textContent = msg;
+        }
+
+        function appendLog(fileName) {
+            const row = document.createElement("div");
+            row.textContent = `✓ ${fileName}`;
+            document.getElementById("log").appendChild(row);
+        }
+
+        async function initSession() {
+            try {
+                const res = await fetch(`${RELAY_URL}?action=create`, {
+                    method: "POST",
+                    headers: baseHeaders
+                });
+                const data = await res.json();
+                if (!res.ok || !data.sessionId) {
+                    setStatus("Session error. Refresh page.");
+                    return;
+                }
+
+                sessionId = data.sessionId;
+                pcToken = data.pcToken;
+
+                document.getElementById("otp").textContent = data.otp;
+                const qrPayload = `scansense://${sessionId}`;
+                document.getElementById("qr").src =
+                    `https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=${encodeURIComponent(qrPayload)}`;
+
+                setStatus("Waiting for scans...");
+                pollTimer = setInterval(checkForFiles, 2000);
+            } catch (err) {
+                setStatus("Connection failed. Refresh page.");
+            }
+        }
+
+        function closeSession() {
+            if (!sessionId || !pcToken) return;
+            fetch(`${RELAY_URL}?action=close`, {
+                method: "POST",
+                headers: baseHeaders,
+                body: JSON.stringify({ sessionId, pcToken }),
                 keepalive: true
             });
         }
-        window.addEventListener("pagehide", markOffline);
-        window.addEventListener("beforeunload", markOffline);
-
-        // Only tracks files currently in-flight so the same filename can be sent again
-        const inProgress = new Set();
+        window.addEventListener("pagehide", closeSession);
+        window.addEventListener("beforeunload", closeSession);
 
         async function checkForFiles() {
+            if (!sessionId || !pcToken) return;
             try {
-                const res = await fetch(`${SUPABASE_URL}/storage/v1/object/list/${BUCKET}`, {
+                const res = await fetch(`${RELAY_URL}?action=poll`, {
                     method: "POST",
-                    headers: { ...headers, "Content-Type": "application/json" },
-                    body: JSON.stringify({ prefix: sessionId })
+                    headers: baseHeaders,
+                    body: JSON.stringify({ sessionId, pcToken })
                 });
 
-                const files = await res.json();
+                if (res.status === 401) {
+                    clearInterval(pollTimer);
+                    setStatus("Session expired. Refresh page.");
+                    return;
+                }
+
+                const data = await res.json();
+                const files = data.files;
                 if (!Array.isArray(files)) return;
 
                 for (const file of files) {
-                    if (!file.name || file.name === "online.txt" || inProgress.has(file.name)) continue;
+                    if (!file.name || !file.url || inProgress.has(file.name)) continue;
                     inProgress.add(file.name);
 
                     try {
-                        const filePath = `${sessionId}/${file.name}`;
-                        const downloadUrl = `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/${filePath}?t=${Date.now()}`;
+                        setStatus(`Downloading ${file.name}...`);
 
-                        document.getElementById("status").textContent = `Downloading ${file.name}...`;
+                        const fileRes = await fetch(file.url);
+                        const buf = await fileRes.arrayBuffer();
+                        const bytes = new Uint8Array(buf);
 
-                        const fileRes = await fetch(downloadUrl);
-                        const blob = await fileRes.blob();
-                        const a = document.createElement("a");
-                        a.href = URL.createObjectURL(blob);
-                        a.download = file.name;
-                        document.body.appendChild(a);
-                        a.click();
-                        a.remove();
+                        // Verify %PDF- header before saving to PC
+                        const isPdf = bytes.length >= 5 &&
+                            bytes[0] === 0x25 && bytes[1] === 0x50 &&
+                            bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2D;
 
-                        await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${filePath}`, {
-                            method: "DELETE",
-                            headers
+                        if (isPdf) {
+                            const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+                            const blob = new Blob([buf], { type: "application/pdf" });
+                            const a = document.createElement("a");
+                            a.href = URL.createObjectURL(blob);
+                            a.download = safeName.toLowerCase().endsWith(".pdf") ? safeName : `${safeName}.pdf`;
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            URL.revokeObjectURL(a.href);
+                            appendLog(safeName);
+                        }
+
+                        await fetch(`${RELAY_URL}?action=delete_file`, {
+                            method: "POST",
+                            headers: baseHeaders,
+                            body: JSON.stringify({ sessionId, pcToken, fileName: file.name })
                         });
 
-                        document.getElementById("status").textContent = "Ready for next scan.";
-                        document.getElementById("log").innerHTML += `<div>✓ ${file.name}</div>`;
+                        setStatus("Ready for next scan.");
                     } finally {
                         inProgress.delete(file.name);
                     }
@@ -105,7 +159,7 @@
             }
         }
 
-        setInterval(checkForFiles, 2000);
+        initSession();
     </script>
 </body>
 </html>
